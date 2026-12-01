@@ -2,6 +2,13 @@
 
 ## not yet released
 
+## `v1.1.5.1`
+
+- Add `-I` / `--interactive` (`tty` mode): attach each `ssh` to the terminal
+    (with `-t`) so remote commands can prompt for input.
+    Serializes one host at a time (implies `-m 1`);
+    This cannot be combined with `-j`, `-g`, `-s` or `-m` greater than 1.
+
 ## `v1.1.5`
 
 - Add GitHub Actions CI for Linux and macOS.

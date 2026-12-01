@@ -18,7 +18,7 @@ for each host.  Child stdout and stderr are written to \fBsshp\fR's standard
 output.
 .SH MODES
 
-\fBsshp\fR has three modes of execution:
+\fBsshp\fR has four modes of execution:
 .RS
 .IP \(bu 2
 \fBline mode\fR (line\-by\-line output, default).
@@ -26,6 +26,8 @@ output.
 \fBgroup mode\fR (grouped by hostname output, \fB\-g\fR).
 .IP \(bu 2
 \fBjoin mode\fR (grouped by unique output, \fB\-j\fR).
+.IP \(bu 2
+\fBtty mode\fR (serialze one host at a time to the terminal, \fB\-I\fR).
 .RE
 .PP
 The first two modes, \fBline\fR and \fBgroup\fR, operate in largely the same
@@ -34,10 +36,13 @@ printed to the screen.  Line mode buffers the data line\-by\-line, whereas group
 mode does no buffering at all and prints the data once it is read from the
 child.
 .PP
-The last mode, \fBjoin\fR, however, buffers \fIall\fP data from all child
+The third mode, \fBjoin\fR, however, buffers \fIall\fP data from all child
 processes and produces output once every process has finished.  Instead of
 grouping the output by host, it groups identical output and lists the hosts
 that produced it.
+.PP
+The last mode, serializes one host at a time and attaches each ssh to the
+terminal so remote commands can prompt for input.
 .SH OPTIONS
 .TP
 \fB\-a\fR, \fB\-\-anonymous\fR

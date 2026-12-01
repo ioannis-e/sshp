@@ -43,7 +43,7 @@ $ make
 cc -o src/fdwatcher.o -c -D USE_KQUEUE=0 -Wall -Werror -Wextra -Wpedantic -O2 src/fdwatcher.c
 cc -o sshp -Wall -Werror -Wextra -Wpedantic -O2 src/main.c src/fdwatcher.o
 $ ./sshp -v
-v1.1.5
+v1.1.5.1
 ```
 
 Then optionally run `make install` to install `sshp`:
@@ -54,7 +54,7 @@ $ sudo make install
 cp man/sshp.1 /usr/local/man/man1
 cp sshp /usr/local/bin
 $ sshp -v
-v1.1.5
+v1.1.5.1
 ```
 
 > [!NOTE]
@@ -64,21 +64,25 @@ v1.1.5
 About
 -----
 
-`sshp` has 3 modes of execution:
+`sshp` has 4 modes of execution:
 
 - `line mode` (line-by-line output, default).
 - `group mode` (grouped by hostname output, `-g`).
 - `join mode` (grouped by unique output, `-j`).
+- `tty mode` (serialze one host at a time to the terminal, `-I`).
 
 The first 2 modes, `line` and `group`, operate in largely the same way,
 differing only in how data is buffered from the child processes and printed to
 the screen.  Line mode buffers the data line-by-line, whereas group mode does
 no buffering at all and prints the data once it is read from the child.
 
-The last mode, `join`, however, buffers *all* of the data from all of the child
+The third mode, `join`, however, buffers *all* of the data from all of the child
 processes and produces output once all processes have finished.  Instead of
 grouping the output by host, it is grouped by the output itself to show which
 hosts had the same output.
+
+The last mode, serializes one host at a time and attaches each `ssh` to the
+terminal so remote commands can prompt for input.
 
 Examples
 --------
@@ -167,7 +171,7 @@ used to capture this output.
 ``` console
 $ sshp -h
         _
-  _____| |_  _ __     Parallel SSH Executor (v1.1.5)
+  _____| |_  _ __     Parallel SSH Executor (v1.1.5.1)
  (_-<_-< ' \| '_ \    Source: https://github.com/bahamas10/sshp
  /__/__/_||_| .__/    Compiled: Oct  9 2026 00:54:42 (using kqueue)
             |_|       MIT License
@@ -200,6 +204,7 @@ OPTIONS:
   -f, --file <file>          A file of hosts separated by newlines, defaults to stdin.
   -g, --group                Group output by hostname (group mode).
   -h, --help                 Print this message and exit.
+  -I, --interactive          Run ssh on the terminal, one host at a time (implies -m 1).
   -j, --join                 Join hosts together by output (join mode).
   -m, --max-jobs <num>       Max processes to run concurrently, defaults to 50.
   -n, --dry-run              Don't actually execute subprocesses.

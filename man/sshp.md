@@ -27,11 +27,12 @@ output.
 MODES
 -----
 
-`sshp` has three modes of execution:
+`sshp` has four modes of execution:
 
 - `line mode` (line-by-line output, default).
 - `group mode` (grouped by hostname output, `-g`).
 - `join mode` (grouped by unique output, `-j`).
+- `tty mode` (serialze one host at a time to the terminal, `-I`).
 
 The first two modes, `line` and `group`, operate in largely the same
 way.  They differ only in how data is buffered from the child processes and
@@ -39,10 +40,13 @@ printed to the screen.  Line mode buffers the data line-by-line, whereas group
 mode does no buffering at all and prints the data once it is read from the
 child.
 
-The last mode, `join`, however, buffers *all* data from all child
+The third mode, `join`, however, buffers *all* data from all child
 processes and produces output once every process has finished.  Instead of
 grouping the output by host, it groups identical output and lists the hosts
 that produced it.
+
+The last mode, serializes one host at a time and attaches each `ssh` to the
+terminal so remote commands can prompt for input.
 
 OPTIONS
 --------
@@ -72,6 +76,9 @@ OPTIONS
   Join hosts together by output (`join mode`).  This option is mutually
   exclusive with `-a`, `-g`, and `-s`.
 
+`-I`, `--interactive`
+  Run ssh on the terminal, one host at a time (implies -m 1).
+  
 `-m`, `--max-jobs` *num*
   Max processes to run concurrently, defaults to `50`.
 

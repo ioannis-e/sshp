@@ -43,11 +43,12 @@
  *
  * Program Modes
  *
- * sshp has 3 modes of execution:
+ * sshp has 4 modes of execution:
  *
  * - line mode (line-by-line output, default).
  * - group mode (grouped by hostname output, `-g`).
  * - join mode (grouped by unique output, `-j`).
+ * - tty mode (serialze one host at a time to the terminal, `-I`).
  *
  * The first 2 modes, line and group, operate in largely the same way,
  * differing only in how data is buffered from the child processes and
@@ -55,10 +56,13 @@
  * group mode does no buffering at all and prints the data once it is read from
  * the child.
  *
- * The last mode, join, however, buffers *all* of the data from all of the child
+ * The third mode, join, however, buffers *all* of the data from all of the child
  * processes and outputs once all processes have finished.  Instead of grouping
  * the output by host, it is grouped by the output itself to show which hosts
  * had the same output.
+ *
+ * The last mode, serializes one host at a time and attaches each `ssh` to the
+ * terminal so remote commands can prompt for input.
  *
  * ----------------------------------------------------------------------------
  *
@@ -213,7 +217,7 @@
 
 // app details
 #define PROG_NAME	"sshp"
-#define PROG_VERSION	"v1.1.5"
+#define PROG_VERSION	"v1.1.5.1"
 #define PROG_FULL_NAME	"Parallel SSH Executor"
 #define PROG_SOURCE	"https://github.com/bahamas10/sshp"
 #define PROG_LICENSE	"MIT License"
@@ -258,7 +262,8 @@
 enum ProgMode {
 	MODE_LINE = 0,		// line mode, default
 	MODE_GROUP,		// group mode, `-g` or `--group`
-	MODE_JOIN		// join mode, `-j` or `--join`
+	MODE_JOIN,		// join mode, `-j` or `--join`
+	MODE_TTY		// tty mode, `-I` or `--interactive`
 };
 
 /*
@@ -341,8 +346,11 @@ static bool newline_printed = true;
 // If stdout is a tty
 static bool stdout_isatty;
 
+// controlling terminal, used by -I (interactive mode)
+static int tty_fd = -1;
+
 // CLI options for getopt_long
-static char *short_options = "+ac:def:ghi:jl:m:no:p:qstvx:";
+static char *short_options = "+ac:def:ghIi:jl:m:no:p:qstvx:";
 static struct option long_options[] = {
 	{"max-line-length", required_argument, NULL, 1000},
 	{"max-output-length", required_argument, NULL, 1001},
@@ -354,6 +362,7 @@ static struct option long_options[] = {
 	{"group", no_argument, NULL, 'g'},
 	{"help", no_argument, NULL, 'h'},
 	{"identity", required_argument, NULL, 'i'},
+	{"interactive", no_argument, NULL, 'I'},
 	{"join", no_argument, NULL, 'j'},
 	{"login", required_argument, NULL, 'l'},
 	{"max-jobs", required_argument, NULL, 'm'},
@@ -377,8 +386,10 @@ static struct opts {
 	bool exit_codes;	// -e, --exit-codes
 	char *file;		// -f, --file <file>
 	bool group;		// -g, --group
+	bool interactive;	// -I, --interactive
 	bool join;		// -j, --join
 	int max_jobs;		// -m, --max-jobs <num>
+	bool max_jobs_set;	// true if -m was given
 	bool dry_run;		// -n, --dry-run
 	char *port;		// -p, --port <port>
 	bool silent;		// -s, --silent
@@ -427,7 +438,7 @@ print_usage(FILE *s)
 	fprintf(s, "%s Source: %s%s\n", grn, PROG_SOURCE, rst);
 	fprintf(s, "%s /__/__/_||_| .__/%s   ", mag, rst);
 	fprintf(s, "%s Compiled: %s %s (using %s)%s\n", grn, __DATE__,
-	    __TIME__, fdwatcher_ev_interface(), rst);
+		__TIME__, fdwatcher_ev_interface(), rst);
 	fprintf(s, "%s            |_|   %s   ", mag, rst);
 	fprintf(s, "%s %s%s\n", grn, PROG_LICENSE, rst);
 	fprintf(s, "\n");
@@ -436,7 +447,7 @@ print_usage(FILE *s)
 	// usage
 	fprintf(s, "%sUSAGE:%s\n", ylw, rst);
 	fprintf(s, "%s    %s [-m maxjobs] [-f file] command ...%s\n",
-	    grn, PROG_NAME, rst);
+		grn, PROG_NAME, rst);
 	fprintf(s, "\n");
 	// examples
 	fprintf(s, "%sEXAMPLES:%s\n", ylw, rst);
@@ -448,17 +459,17 @@ print_usage(FILE *s)
 	fprintf(s, "    ssh into a list of hosts passed on the command line, ");
 	fprintf(s, "limit max parallel\n");
 	fprintf(s, "    connections to 3, and grab the output of %spgrep%s.\n",
-	    grn, rst);
+		grn, rst);
 	fprintf(s, "\n");
 	fprintf(s, "%s      %s -m 3 -f hosts.txt pgrep -fl process%s\n",
-	    grn, PROG_NAME, rst);
+		grn, PROG_NAME, rst);
 	fprintf(s, "\n");
 	fprintf(s, "    Upgrade packages on all hosts in the list ");
 	fprintf(s, "one-by-one, grouping the output\n");
 	fprintf(s, "    by host, with debugging output enabled.\n");
 	fprintf(s, "\n");
 	fprintf(s, "%s      %s -m 1 -f hosts.txt -d -g pkg-manager update%s\n",
-	    grn, PROG_NAME, rst);
+		grn, PROG_NAME, rst);
 	fprintf(s, "\n");
 	// options
 	fprintf(s, "%sOPTIONS:%s\n", ylw, rst);
@@ -470,7 +481,7 @@ print_usage(FILE *s)
 	fprintf(s, "Enable debug info, defaults to %sfalse%s.\n", grn, rst);
 	fprintf(s, "%s  -e%s,%s --exit-codes           %s", grn, rst, grn, rst);
 	fprintf(s, "Show command exit codes, defaults to %sfalse%s.\n",
-	    grn, rst);
+		grn, rst);
 	fprintf(s, "%s  -f%s,%s --file <file>          %s", grn, rst, grn, rst);
 	fprintf(s, "A file of hosts separated by newlines, ");
 	fprintf(s, "defaults to %sstdin%s.\n", grn, rst);
@@ -478,12 +489,14 @@ print_usage(FILE *s)
 	fprintf(s, "Group output by hostname (%sgroup mode%s).\n", grn, rst);
 	fprintf(s, "%s  -h%s,%s --help                 %s", grn, rst, grn, rst);
 	fprintf(s, "Print this message and exit.\n");
+	fprintf(s, "%s  -I%s,%s --interactive          %s", grn, rst, grn, rst);
+	fprintf(s, "Run ssh on the terminal, one host at a time (implies -m 1).\n");
 	fprintf(s, "%s  -j%s,%s --join                 %s", grn, rst, grn, rst);
 	fprintf(s, "Join hosts together by output (%sjoin mode%s).\n",
-	    grn, rst);
+		grn, rst);
 	fprintf(s, "%s  -m%s,%s --max-jobs <num>       %s", grn, rst, grn, rst);
 	fprintf(s, "Max processes to run concurrently, defaults to %s50%s.\n",
-	    grn, rst);
+		grn, rst);
 	fprintf(s, "%s  -n%s,%s --dry-run              %s", grn, rst, grn, rst);
 	fprintf(s, "Don't actually execute subprocesses.\n");
 	fprintf(s, "%s  -s%s,%s --silent               %s", grn, rst, grn, rst);
@@ -502,11 +515,11 @@ print_usage(FILE *s)
 	fprintf(s, "%s  --max-output-length <num>  %s", grn, rst);
 	fprintf(s, "Maximum output length (in %sjoin mode%s), ", grn, rst);
 	fprintf(s, "defaults to %s%d%s.\n",
-	    grn, DEFAULT_MAX_OUTPUT_LENGTH, rst);
+		grn, DEFAULT_MAX_OUTPUT_LENGTH, rst);
 	fprintf(s, "\n");
 	// ssh options
 	fprintf(s, "%sSSH OPTIONS:%s (passed directly to ssh)\n",
-	    ylw, rst);
+		ylw, rst);
 	fprintf(s, "%s  -i%s,%s --identity <ident>     %s", grn, rst, grn, rst);
 	fprintf(s, "ssh identity file to use.\n");
 	fprintf(s, "%s  -l%s,%s --login <name>         %s", grn, rst, grn, rst);
@@ -521,7 +534,7 @@ print_usage(FILE *s)
 	// see more
 	fprintf(s, "%sMORE:%s\n", ylw, rst);
 	fprintf(s, "    See %s%s%s(1) for more information.\n",
-	    grn, PROG_NAME, rst);
+		grn, PROG_NAME, rst);
 }
 
 /*
@@ -543,6 +556,7 @@ prog_mode_to_string(enum ProgMode mode)
 	case MODE_LINE: return "line";
 	case MODE_GROUP: return "group";
 	case MODE_JOIN: return "join";
+	case MODE_TTY: return "tty";
 	default: errx(3, "unknown ProgMode: %d", mode);
 	}
 }
@@ -585,8 +599,8 @@ print_status(void)
 				continue;
 			}
 			printf("--> pid %s%d%s %s%s%s\n",
-			    colors.magenta, h->cp->pid, colors.reset,
-			    colors.cyan, h->name, colors.reset);
+				colors.magenta, h->cp->pid, colors.reset,
+				colors.cyan, h->name, colors.reset);
 		}
 	}
 }
@@ -605,8 +619,8 @@ kill_running_processes(void)
 		assert(h->cp->pid > 0);
 
 		DEBUG("killing pid %s%d%s %s%s%s\n",
-		    colors.magenta, h->cp->pid, colors.reset,
-		    colors.cyan, h->name, colors.reset);
+			colors.magenta, h->cp->pid, colors.reset,
+			colors.cyan, h->name, colors.reset);
 
 		if (kill(h->cp->pid, SIGTERM) == -1) {
 			warn("send SIGTERM to pid %d", h->cp->pid);
@@ -672,7 +686,7 @@ handle_pending_signals(void)
 	int sig = terminate_requested;
 	if (sig != 0) {
 		printf("\n%s%s%s received\n", colors.yellow,
-		    signal_to_str(sig), colors.reset);
+			signal_to_str(sig), colors.reset);
 		exit(4);
 	}
 
@@ -680,7 +694,7 @@ handle_pending_signals(void)
 	if (status_requested != 0) {
 		status_requested = 0;
 		printf("\n%sSIGUSR1%s received\n",
-		    colors.yellow, colors.reset);
+			colors.yellow, colors.reset);
 		print_status();
 		printf("\n");
 		fflush(stdout);
@@ -700,8 +714,8 @@ reset_signal_handlers(void)
 	sigemptyset(&sig.sa_mask);
 	sig.sa_flags = 0;
 	if (sigaction(SIGUSR1, &sig, NULL) == -1 ||
-	    sigaction(SIGTERM, &sig, NULL) == -1 ||
-	    sigaction(SIGINT, &sig, NULL) == -1) {
+		sigaction(SIGTERM, &sig, NULL) == -1 ||
+		sigaction(SIGINT, &sig, NULL) == -1) {
 		child_err(3, "reset signal handlers");
 	}
 }
@@ -774,7 +788,7 @@ static ChildProcess *
 child_process_create(void)
 {
 	ChildProcess *cp = safe_malloc(sizeof (ChildProcess),
-	    "child_process_create");
+		"child_process_create");
 
 	cp->exit_code = -1;
 	cp->finished_time = -1;
@@ -799,7 +813,7 @@ child_process_stdio_done(ChildProcess *cp)
 	assert(cp != NULL);
 
 	return (cp->stdout_fd == -2 && cp->stderr_fd == -2) ||
-	    cp->stdio_fd == -2;
+		cp->stdio_fd == -2;
 }
 
 /*
@@ -875,14 +889,17 @@ fdev_create(Host *host, enum PipeType type)
 	switch (opts.mode) {
 	case MODE_LINE:
 		fdev->buffer = safe_malloc(opts.max_line_length + 2,
-		    "fdev->buffer");
+			"fdev->buffer");
 		break;
 	case MODE_JOIN:
 		fdev->buffer = safe_malloc(opts.max_output_length + 1,
-		    "fdev->buffer");
+			"fdev->buffer");
 		break;
 	case MODE_GROUP:
 		// stdio is not buffered in group mode
+		break;
+	case MODE_TTY:
+		// stdio goes straight to the terminal in tty mode
 		break;
 	default: errx(3, "unknown mode: %d", opts.mode);
 	}
@@ -1037,13 +1054,13 @@ validate_hostname(const char *hostname, int lineno)
 
 	if (hostname[0] == '-') {
 		errx(2, "hosts file line %d: hostname cannot start with '-'",
-		    lineno);
+			lineno);
 	}
 
 	for (; *p != '\0'; p++) {
 		if (isspace(*p) || iscntrl(*p)) {
 			errx(2, "hosts file line %d: hostname contains "
-			    "whitespace or control characters", lineno);
+				"whitespace or control characters", lineno);
 		}
 	}
 }
@@ -1177,13 +1194,30 @@ spawn_child_process(Host *host)
 	 * dispositions.
 	 */
 	if (sigemptyset(&blocked_signals) == -1 ||
-	    sigaddset(&blocked_signals, SIGUSR1) == -1 ||
-	    sigaddset(&blocked_signals, SIGTERM) == -1 ||
-	    sigaddset(&blocked_signals, SIGINT) == -1) {
+		sigaddset(&blocked_signals, SIGUSR1) == -1 ||
+		sigaddset(&blocked_signals, SIGTERM) == -1 ||
+		sigaddset(&blocked_signals, SIGINT) == -1) {
 		err(3, "create signal mask");
 	}
 	if (sigprocmask(SIG_BLOCK, &blocked_signals, &old_signal_mask) == -1) {
 		err(3, "block signals");
+	}
+
+	/*
+	 * tty mode: label the host since output is not prefixed (unless -a).
+	 * The name is trimmed by the caller only after this runs, so honor -t
+	 * here without modifying the name ssh connects to.
+	 */
+	if (opts.mode == MODE_TTY && !opts.anonymous) {
+		int len = (int)strlen(host->name);
+		char *dot;
+
+		if (opts.trim && (dot = strchr(host->name, '.')) != NULL) {
+			len = (int)(dot - host->name);
+		}
+		printf("[%s%s%s][%s%.*s%s]\n", colors.cyan, PROG_NAME,
+			colors.reset, colors.cyan, len, host->name, colors.reset);
+		fflush(stdout);
 	}
 
 	// fork the process with handled signals blocked
@@ -1220,11 +1254,26 @@ spawn_child_process(Host *host)
 			break;
 		}
 
-		if (dup2(out_fd[PIPE_WRITE_END], STDOUT_FILENO) == -1) {
-			child_err(3, "dup2 stdout");
-		}
-		if (dup2(err_fd[PIPE_WRITE_END], STDERR_FILENO) == -1) {
-			child_err(3, "dup2 stderr");
+		if (opts.mode == MODE_TTY) {
+			/*
+			 * Give ssh the real terminal on all three streams and
+			 * close the pipe write ends so the parent sees EOF
+			 * right away and just waits for the child to exit.
+			 */
+			if (dup2(tty_fd, STDIN_FILENO) == -1 ||
+				dup2(tty_fd, STDOUT_FILENO) == -1 ||
+				dup2(tty_fd, STDERR_FILENO) == -1) {
+				child_err(3, "dup2 tty");
+			}
+			close(out_fd[PIPE_WRITE_END]);
+			close(err_fd[PIPE_WRITE_END]);
+		} else {
+			if (dup2(out_fd[PIPE_WRITE_END], STDOUT_FILENO) == -1) {
+				child_err(3, "dup2 stdout");
+			}
+			if (dup2(err_fd[PIPE_WRITE_END], STDERR_FILENO) == -1) {
+				child_err(3, "dup2 stderr");
+			}
 		}
 
 		execvp(command[0], command);
@@ -1258,8 +1307,8 @@ spawn_child_process(Host *host)
 	}
 
 	DEBUG("%s%d%s %s%s%s spawned\n",
-	    colors.magenta, host->cp->pid, colors.reset,
-	    colors.cyan, host->name, colors.reset);
+		colors.magenta, host->cp->pid, colors.reset,
+		colors.cyan, host->name, colors.reset);
 }
 
 /*
@@ -1351,7 +1400,7 @@ wait_for_child(Host *host)
 	// print the exit message
 	if (opts.exit_codes || opts.debug) {
 		char *code_color = cp->exit_code == 0 ?
-		    colors.green : colors.red;
+			colors.green : colors.red;
 		long delta = cp->finished_time - cp->started_time;
 
 		// check if a newline is needed
@@ -1363,15 +1412,15 @@ wait_for_child(Host *host)
 		// print the exit status
 		if (opts.debug) {
 			printf("[%s%s%s] %s%d%s %s%s%s exited: %s%d%s ",
-			    colors.cyan, PROG_NAME, colors.reset,
-			    colors.magenta, pid, colors.reset,
-			    colors.cyan, host->name, colors.reset,
-			    code_color, cp->exit_code, colors.reset);
+				colors.cyan, PROG_NAME, colors.reset,
+				colors.magenta, pid, colors.reset,
+				colors.cyan, host->name, colors.reset,
+				code_color, cp->exit_code, colors.reset);
 		} else {
 			assert(opts.exit_codes);
 			printf("[%s%s%s] exited: %s%d%s ",
-			    colors.cyan, host->name, colors.reset,
-			    code_color, cp->exit_code, colors.reset);
+				colors.cyan, host->name, colors.reset,
+				code_color, cp->exit_code, colors.reset);
 		}
 		printf("(%s%ld%s ms)\n", colors.magenta, delta, colors.reset);
 	}
@@ -1610,6 +1659,7 @@ read_active_fd(FdEvent *fdev)
 			case MODE_LINE: fd_done_line(fdev); break;
 			case MODE_GROUP: fd_done_group(fdev); break;
 			case MODE_JOIN: fd_done_join(fdev); break;
+			case MODE_TTY: break;
 			default: errx(3, "unknown mode: %d", opts.mode);
 			}
 
@@ -1628,6 +1678,7 @@ read_active_fd(FdEvent *fdev)
 		case MODE_JOIN: process_data_join(fdev, buf, bytes); break;
 		case MODE_LINE: process_data_line(fdev, buf, bytes); break;
 		case MODE_GROUP: process_data_group(fdev, buf, bytes); break;
+		case MODE_TTY: break;
 		default: errx(3, "unknown mode: %d", opts.mode); break;
 		}
 	}
@@ -1666,7 +1717,7 @@ finish_join_mode(int num_hosts)
 {
 	int idx = 0;
 	int *count = safe_malloc(sizeof (int) * num_hosts,
-	    "finish_join_mode count");
+		"finish_join_mode count");
 
 	// loop the hosts to check and categorize their output
 	for (Host *h1 = hosts; h1 != NULL; h1 = h1->next) {
@@ -1698,16 +1749,16 @@ finish_join_mode(int num_hosts)
 	}
 
 	printf("finished with %s%d%s unique result%s\n\n",
-	    colors.magenta, idx, colors.reset, pluralize(idx));
+		colors.magenta, idx, colors.reset, pluralize(idx));
 
 	// loop the unique results
 	for (int i = 0; i < idx; i++) {
 		char *output = NULL;
 
 		printf("hosts (%s%d%s/%s%d%s):%s",
-		    colors.magenta, count[i], colors.reset,
-		    colors.magenta, num_hosts, colors.reset,
-		    colors.cyan);
+			colors.magenta, count[i], colors.reset,
+			colors.magenta, num_hosts, colors.reset,
+			colors.cyan);
 
 		for (Host *h = hosts; h != NULL; h = h->next) {
 			if (h->cp->output_idx != i) {
@@ -1725,7 +1776,7 @@ finish_join_mode(int num_hosts)
 		// alert if the output is empty
 		if (output[0] == '\0') {
 			printf("%s- no output -%s",
-			    colors.magenta, colors.reset);
+				colors.magenta, colors.reset);
 		}
 
 		// print a newline if there isn't one
@@ -1746,9 +1797,9 @@ static void
 print_progress_line(int done, int num_hosts)
 {
 	printf("[%s%s%s] finished %s%d%s/%s%d%s\r",
-	    colors.cyan, PROG_NAME, colors.reset,
-	    colors.magenta, done, colors.reset,
-	    colors.magenta, num_hosts, colors.reset);
+		colors.cyan, PROG_NAME, colors.reset,
+		colors.magenta, done, colors.reset,
+		colors.magenta, num_hosts, colors.reset);
 	fflush(stdout);
 }
 
@@ -1791,7 +1842,7 @@ main_loop(int num_hosts)
 
 		// wait for fd events
 		num_events = fdwatcher_wait(fdw, fdevs, FDW_MAX_EVENTS,
-		    FDW_WAIT_TIMEOUT);
+			FDW_WAIT_TIMEOUT);
 		if (num_events == -1) {
 			if (errno == EINTR) {
 				continue;
@@ -1812,8 +1863,8 @@ main_loop(int num_hosts)
 			ChildProcess *cp = host->cp;
 
 			if (cp->state != CP_STATE_RUNNING ||
-			    !child_process_stdio_done(cp) ||
-			    !wait_for_child(host)) {
+				!child_process_stdio_done(cp) ||
+				!wait_for_child(host)) {
 				continue;
 			}
 
@@ -1856,7 +1907,7 @@ parse_hosts(FILE *f)
 		 */
 		if (!lsplit_str(hostname, '\n') && !feof(f)) {
 			errx(2, "hosts file line %d too long (>= %d chars)\n%s",
-			    lineno, _POSIX_HOST_NAME_MAX, hostname);
+				lineno, _POSIX_HOST_NAME_MAX, hostname);
 		}
 
 		// strip the carriage return from CRLF input
@@ -1917,7 +1968,7 @@ parse_positive_int(const char *value, const char *opt, int max)
 	parsed = strtol(value, &end, 10);
 
 	if (errno == ERANGE || end == value || *end != '\0' ||
-	    parsed < 1 || parsed > max) {
+		parsed < 1 || parsed > max) {
 		errx(2, "invalid value for `%s`: '%s'", opt, value);
 	}
 
@@ -1936,15 +1987,15 @@ parse_arguments(int argc, char **argv)
 
 	// get options
 	while ((opt = getopt_long(argc, argv, short_options, long_options,
-	    NULL)) != -1) {
+		NULL)) != -1) {
 		switch (opt) {
 		case 1000:
 			opts.max_line_length = parse_positive_int(optarg,
-			    "--max-line-length", INT_MAX - 2);
+				"--max-line-length", INT_MAX - 2);
 			break;
 		case 1001:
 			opts.max_output_length = parse_positive_int(optarg,
-			    "--max-output-length", INT_MAX - 1);
+				"--max-output-length", INT_MAX - 1);
 			break;
 		case 'a': opts.anonymous = true; break;
 		case 'c': opts.color = optarg; break;
@@ -1953,12 +2004,14 @@ parse_arguments(int argc, char **argv)
 		case 'f': opts.file = optarg; break;
 		case 'g': opts.group = true; break;
 		case 'h': help_option = true; break;
+		case 'I': opts.interactive = true; break;
 		case 'i': opts.identity = optarg; break;
 		case 'j': opts.join = true; break;
 		case 'l': opts.login = optarg; break;
 		case 'm':
+			opts.max_jobs_set = true;
 			opts.max_jobs = parse_positive_int(optarg,
-			    "-m", INT_MAX);
+				"-m", INT_MAX);
 			break;
 		case 'n': opts.dry_run = true; break;
 		case 'o': push_arguments("-o", optarg, NULL); break;
@@ -1984,9 +2037,25 @@ parse_arguments(int argc, char **argv)
 	if (opts.join && opts.anonymous) {
 		errx(2, "`-j` and `-a` are mutually exclusive");
 	}
+	if (opts.interactive) {
+		if (opts.join || opts.group) {
+			errx(2, "`-I` cannot be used with `-j` or `-g`");
+		}
+		if (opts.silent) {
+			errx(2, "`-I` and `-s` are mutually exclusive");
+		}
+		if (opts.max_jobs_set && opts.max_jobs > 1) {
+			errx(2, "`-I` cannot be used with `-m` greater than 1");
+		}
+		opts.max_jobs = 1;
+	}
+
 	// set current sshp mode
 	assert(!(opts.join && opts.group));
-	if (opts.join) {
+	assert(!(opts.interactive && (opts.join || opts.group)));
+	if (opts.interactive) {
+		opts.mode = MODE_TTY;
+	} else if (opts.join) {
 		opts.mode = MODE_JOIN;
 	} else if (opts.group) {
 		opts.mode = MODE_GROUP;
@@ -2026,6 +2095,9 @@ parse_arguments(int argc, char **argv)
 	}
 
 	// add options to command
+	if (opts.interactive) {
+		push_arguments("-t", NULL);
+	}
 	if (opts.quiet) {
 		push_arguments("-q", NULL);
 	}
@@ -2101,6 +2173,28 @@ main(int argc, char **argv)
 	// handle CLI options
 	parse_arguments(argc, argv);
 
+	// interactive mode: children talk to the real terminal
+	if (opts.interactive && !opts.dry_run) {
+		tty_fd = open("/dev/tty", O_RDWR | O_CLOEXEC);
+		if (tty_fd == -1) {
+			err(2, "`-I` needs a terminal: open /dev/tty");
+		}
+		/*
+		 * If sshp was started with stdio closed, open(2) may return
+		 * 0-2, which is overwritten below (stdin -> /dev/null). Move it
+		 * above stderr so it survives and keeps O_CLOEXEC.
+		 */
+		if (tty_fd <= STDERR_FILENO) {
+			int fd = fcntl(tty_fd, F_DUPFD_CLOEXEC,
+				STDERR_FILENO + 1);
+			if (fd == -1) {
+				err(3, "fcntl F_DUPFD_CLOEXEC");
+			}
+			close(tty_fd);
+			tty_fd = fd;
+		}
+	}
+
 	// open /dev/null to overwrite stdin
 	dev_null_fd = open("/dev/null", O_RDONLY);
 	if (dev_null_fd == -1) {
@@ -2164,10 +2258,10 @@ main(int argc, char **argv)
 	if (opts.debug) {
 		// print hosts
 		DEBUG("hosts (%s%d%s): [ ",
-		    colors.magenta, num_hosts, colors.reset);
+			colors.magenta, num_hosts, colors.reset);
 		for (Host *h = hosts; h != NULL; h = h->next) {
 			printf("%s'%s'%s ",
-			    colors.green, h->name, colors.reset);
+				colors.green, h->name, colors.reset);
 		}
 		printf("]\n");
 
@@ -2190,11 +2284,11 @@ main(int argc, char **argv)
 
 		// print mode
 		DEBUG("mode: %s%s%s\n",
-		    colors.green, prog_mode_to_string(opts.mode), colors.reset);
+			colors.green, prog_mode_to_string(opts.mode), colors.reset);
 
 		// print max jobs
 		DEBUG("max-jobs: %s%d%s\n",
-		    colors.green, opts.max_jobs, colors.reset);
+			colors.green, opts.max_jobs, colors.reset);
 	}
 
 	// start the main loop!
